@@ -1,0 +1,527 @@
+From 7f6c9c3d4791f21e1a0fc54e0c5f91a5b3f9f4c3 Mon Sep 17 00:00:00 2001
+From: student <student@localhost>
+Date: Fri, 11 Dec 2026 22:46:47 +0000
+Subject: [PATCH] genhtml: basic block coverage column (--block-cov)
+
+---
+ bin/genhtml | 319 +++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 316 insertions(+), 3 deletions(-)
+
+diff --git a/bin/genhtml b/bin/genhtml
+index fa90669..30597df 100755
+--- a/bin/genhtml
++++ b/bin/genhtml
+@@ -138,6 +138,15 @@ our $fn_med_limit;
+ our $br_hi_limit;
+ our $br_med_limit;
+ 
++# basic block coverage (--block-cov)
++our @block_cov_files;
++our $blk_coverage = 0;
++our $blk_hi_limit;
++our $blk_med_limit;
++our %blk_by_path;
++our %blk_by_base;
++our %blk_used;
++
+ # Width of overview image
+ our $overview_width = 80;
+ 
+@@ -187,6 +196,7 @@ our $SORT_BRANCH = 3;
+ # function detail sort types
+ our $SORT_MISSING_LINE   = 4;    # by number of not-hit lines in function
+ our $SORT_MISSING_BRANCH = 5;    # by number of not-hit branches in function
++our $SORT_BLOCK = 6;
+ 
+ # Fileview heading types
+ our $HEAD_NO_DETAIL     = 1;
+@@ -469,6 +479,8 @@ sub new
+     _initCounts($self, 'line');
+     _initCounts($self, 'function');
+     _initCounts($self, 'branch');
++    _initCounts($self, 'block')
++        if $main::blk_coverage;
+ 
+     for my $type ("line", "branch", "function") {
+         my $g = $type . "_age";
+@@ -594,6 +606,8 @@ sub get_sorted_keys
+     } elsif ($sort_type == $SORT_FUNC) {
+         # Sort by number of instrumented functions without coverage
+         $covtype = 'function';
++    } elsif ($main::blk_coverage && $sort_type == $SORT_BLOCK) {
++        $covtype = 'block';
+     } else {
+         die("unexpected sort type $sort_type")
+             unless ($sort_type == $SORT_BRANCH);
+@@ -859,6 +873,13 @@ sub append
+             $self->{$group}->{$key} += $record->{$group}->{$key};
+         }
+     }
++    #   total(dir) = sum(total(file)), hit(dir) = sum(hit(file)).
++    if ($main::blk_coverage && exists($record->{block})) {
++        foreach my $key (keys %{$self->{block}}) {
++            $self->{block}->{$key} += $record->{block}->{$key}
++                if exists($record->{block}->{$key});
++        }
++    }
+ 
+     # there will be no date info if we didn't also collect owner data
+     #   merge the date- and owner data, if if we aren't going to display it
+@@ -1072,6 +1093,30 @@ sub b_hit
+     return $self->{branch}->{hit};
+ }
+ 
++sub blk_found
++{
++    my $self = shift;
++    return 0 unless exists($self->{block});
++    return $self->{block}->{found};
++}
++
++sub blk_hit
++{
++    my $self = shift;
++    return 0 unless exists($self->{block});
++    return $self->{block}->{hit};
++}
++
++sub blk_set
++{
++    my ($self, $found, $hit) = @_;
++    _initCounts($self, 'block') unless exists($self->{block});
++    $self->{block}->{found} = $found;
++    $self->{block}->{hit}   = $hit;
++    $self->{block}->{GNC} = $hit;
++    $self->{block}->{UNC} = $found - $hit;
++}
++
+ sub checkCoverageCriteria
+ {
+     my $self = shift;
+@@ -1653,6 +1698,25 @@ sub secondaryElementFileData
+     return [$name, $sourceSummary, $sourceFile, $page_link, $self->[0]];
+ }
+ 
++package NoBlockDataCallback;
++# empty cells for rows without block data (per-test, owner, date)
++sub new
++{
++    my $class = shift;
++    my $self  = [];
++    return bless $self, $class;
++}
++
++sub get
++{
++    return 0;
++}
++
++sub count
++{
++    return 0;
++}
++
+ package CovTypeSummaryCallback;
+ # callback class to return total branches in each TLA categroy
+ sub new
+@@ -1663,7 +1727,8 @@ sub new
+     die("$covType not supported yet")
+         unless ($covType eq 'line' ||
+                 $covType eq 'branch' ||
+-                $covType eq 'function');
++                $covType eq 'function' ||
++                $covType eq 'block');
+     my $self = [$summary, $covType];
+     bless $self, $class;
+     return $self;
+@@ -4987,6 +5052,7 @@ our $dark_mode;             # Use dark mode palette or normal
+ our $charset = "UTF-8";     # Default charset for HTML pages
+ our @fileview_sortlist;
+ our @fileview_sortname = ("", "-sort-l", "-sort-f", "-sort-b");
++$fileview_sortname[$SORT_BLOCK] = "-sort-blk";
+ our @fileview_prefixes = ("");
+ our @funcview_sortlist;
+ our @rate_name    = ("Lo", "Med", "Hi");
+@@ -5108,7 +5174,8 @@ my %genhtml_options = (
+               "dark-mode"          => \$dark_mode,
+               "show-navigation"    => \$show_tla,
+               "show-proportion"    => \$show_functionProportions,
+-              "suppress-aliases"   => \$suppress_function_aliases,);
++              "suppress-aliases"   => \$suppress_function_aliases,
++              "block-cov=s" => \@block_cov_files,);
+ # Parse command line options
+ if (!lcovutil::parseOptions(\%genhtml_rc_opts, \%genhtml_options)) {
+     print(STDERR "Use $tool_name --help to get usage information\n");
+@@ -5122,6 +5189,9 @@ $fn_hi_limit  = $hi_limit if (!defined($fn_hi_limit));
+ $fn_med_limit = $med_limit if (!defined($fn_med_limit));
+ $br_hi_limit  = $hi_limit if (!defined($br_hi_limit));
+ $br_med_limit = $med_limit if (!defined($br_med_limit));
++$blk_hi_limit  = $hi_limit if (!defined($blk_hi_limit));
++$blk_med_limit = $med_limit if (!defined($blk_med_limit));
++$blk_coverage = 1 if @block_cov_files;
+ 
+ @datebins                   = @rc_date_bins unless @datebins;
+ @SourceFile::annotateScript = @rc_annotate_script
+@@ -5342,6 +5412,7 @@ if ($sort) {
+     push(@fileview_sortlist, $SORT_LINE);
+     push(@fileview_sortlist, $SORT_FUNC) if ($lcovutil::func_coverage);
+     push(@fileview_sortlist, $SORT_BRANCH) if ($lcovutil::br_coverage);
++    push(@fileview_sortlist, $SORT_BLOCK) if ($blk_coverage);
+     push(@funcview_sortlist, $SORT_LINE);
+     if ($show_functionProportions) {
+         push(@funcview_sortlist, $SORT_MISSING_LINE);
+@@ -5555,6 +5626,8 @@ HTML OUTPUT
+                                     non-differential source code detail page
+       --show-proportion             Show function coverage rates
+       --suppress-aliases            Merge data for function aliases
++      --block-cov FILE              Add Basic Block Coverage from JSON FILE
++                                    (from blkcov-merge); may be repeated
+ 
+ For more information see the genhtml man page.
+ END_OF_USAGE
+@@ -5598,9 +5671,136 @@ sub print_overall_rate($$$$)
+             }
+         }
+     }
++    if ($main::blk_coverage) {
++        info(-1,
++             "  basic blocks......: %s\n",
++             get_overall_line($summary->blk_found(), $summary->blk_hit(),
++                              'block'));
++    }
+     summarize_cov_filters();
+ }
+ 
++# absolute path without '.', '..' and duplicate slashes
++sub blk_norm_path($)
++{
++    my $p = shift;
++    return '' unless defined($p) && $p ne '';
++    $p = File::Spec->catfile($main::cwd, $p)
++        unless File::Spec->file_name_is_absolute($p);
++    my @out;
++    foreach my $c (split(m{/+}, $p)) {
++        next if $c eq '' || $c eq '.';
++        if ($c eq '..') { pop(@out); next; }
++        push(@out, $c);
++    }
++    return '/' . join('/', @out);
++}
++
++# read --block-cov files; several files are merged by block key
++sub load_block_cov(@)
++{
++    my @files = @_;
++    my $decode;
++    foreach my $m ('Cpanel::JSON::XS', 'JSON::XS', 'JSON::PP') {
++        if (eval("require $m; 1")) {
++            my $obj = $m->new()->utf8();
++            $decode = sub { return $obj->decode($_[0]) };
++            last;
++        }
++    }
++    die("ERROR: no Perl JSON module found (JSON::PP is part of core perl)\n")
++        unless $decode;
++
++    foreach my $f (@files) {
++        info("Reading basic block report $f\n");
++        open(my $fh, '<:raw', $f) or
++            die("ERROR: cannot read basic block report '$f': $!\n");
++        local $/;
++        my $text = <$fh>;
++        close($fh);
++        my $data = eval { $decode->($text) };
++        die("ERROR: '$f' is not a valid JSON file: $@\n")
++            if (!defined($data) || ref($data) ne 'HASH');
++        die("ERROR: '$f' does not look like a basic block report "
++                . "(expected key 'files'; raw blk-*.json files must be "
++                . "merged with blkcov-merge first)\n")
++            unless ref($data->{files}) eq 'HASH';
++
++        while (my ($path, $fd) = each(%{$data->{files}})) {
++            next unless ref($fd) eq 'HASH';
++            my $np     = blk_norm_path($path);
++            my $blocks = ($blk_by_path{$np} //= {});
++            if (ref($fd->{blocks}) eq 'ARRAY') {
++                my $i = 0;
++                foreach my $b (@{$fd->{blocks}}) {
++                    my $k = defined($b->{k}) ? $b->{k} :
++                        join(':', $b->{line} // 0, $b->{col} // 0, $i);
++                    $blocks->{$k} += ($b->{hit} // 0) > 0 ? $b->{hit} : 0;
++                    ++$i;
++                }
++            } else {
++                my $t = $fd->{total} // 0;
++                my $h = $fd->{hit}   // 0;
++                $blocks->{'#total'} = $t
++                    if (!exists($blocks->{'#total'}) ||
++                        $blocks->{'#total'} < $t);
++                $blocks->{'#hit'} = $h
++                    if (!exists($blocks->{'#hit'}) || $blocks->{'#hit'} < $h);
++            }
++        }
++    }
++    foreach my $p (keys(%blk_by_path)) {
++        push(@{$blk_by_base{basename($p)}}, $p);
++    }
++    info("Found basic block data for %d source files.\n",
++         scalar(keys(%blk_by_path)));
++}
++
++# (total, hit) for a source file or undef.
++# match order: exact path, realpath, longest common path suffix
++sub block_cov_for($)
++{
++    my $filename = shift;
++    my $np       = blk_norm_path($filename);
++    my $key;
++    if (exists($blk_by_path{$np})) {
++        $key = $np;
++    } else {
++        my $rp = Cwd::realpath($np);
++        if (defined($rp) && exists($blk_by_path{$rp})) {
++            $key = $rp;
++        } else {
++            my @mine = reverse(split(m{/+}, $np));
++            my ($best, $bestLen, $tie) = (undef, 0, 0);
++            foreach my $cand (@{$blk_by_base{basename($np)} // []}) {
++                my @c = reverse(split(m{/+}, $cand));
++                my $n = 0;
++                while ($n < @c && $n < @mine && $c[$n] eq $mine[$n]) { ++$n; }
++                if ($n > $bestLen) {
++                    ($best, $bestLen, $tie) = ($cand, $n, 0);
++                } elsif ($n == $bestLen) {
++                    $tie = 1;
++                }
++            }
++            if (defined($best) && !$tie) {
++                $key = $best;
++            } elsif (defined($best)) {
++                lcovutil::info(
++                    "basic blocks: ambiguous match for $filename - ignored\n");
++            }
++        }
++    }
++    return undef unless defined($key);
++    $blk_used{$key} = 1;
++    my $blocks = $blk_by_path{$key};
++    if (exists($blocks->{'#total'})) {
++        return ($blocks->{'#total'}, $blocks->{'#hit'} // 0);
++    }
++    my $total = scalar(keys(%$blocks));
++    my $hit   = scalar(grep({ $_ > 0 } values(%$blocks)));
++    return ($total, $hit);
++}
++
+ #
+ # gen_html()
+ #
+@@ -5730,6 +5930,32 @@ sub gen_html()
+         write_htaccess_file();
+     }
+ 
++    if ($blk_coverage) {
++        load_block_cov(@block_cov_files);
++        my ($nfiles, $nmatched) = (0, 0);
++        my @nodata;
++        foreach my $f (sort($current_data->files())) {
++            ++$nfiles;
++            if (defined(block_cov_for($f))) {
++                ++$nmatched;
++            } else {
++                push(@nodata, $f);
++            }
++        }
++        info("Basic block data matched for %d of %d source files.\n",
++             $nmatched, $nfiles);
++        info("Source files without basic block data:\n    %s\n",
++             join("\n    ", @nodata))
++            if (@nodata && $lcovutil::verbose);
++        my @unused = grep({ !$blk_used{$_} } sort(keys(%blk_by_path)));
++        if (@unused) {
++            info("%d file(s) from basic block report are not in the "
++                     . "tracefile and are ignored%s\n",
++                 scalar(@unused),
++                 $lcovutil::verbose ? ":\n    " . join("\n    ", @unused) : "");
++        }
++    }
++
+     info("Generating output.\n");
+ 
+     my $genhtml = GenHtml->new($current_data);
+@@ -5923,6 +6149,13 @@ sub process_file($$$$$)
+     $fileSummary->b_found($br_found);
+     $fileSummary->b_hit($br_hit);
+ 
++    my ($blk_found, $blk_hit) = (0, 0);
++    if ($blk_coverage) {
++        my @r = block_cov_for($filename);
++        ($blk_found, $blk_hit) = @r if defined($r[0]);
++        $fileSummary->blk_set($blk_found, $blk_hit);
++    }
++
+     # handle case that file was moved between baseline and current
+     my $baseline_filename = $diff_data->baseline_file_name($filename);
+     # when looking up the baseline file, handle the case that the
+@@ -5943,6 +6176,7 @@ sub process_file($$$$$)
+         if $lcovutil::func_coverage && $fn_found != 0;
+     $r .= " branches=$br_found hit=$br_hit"
+         if $lcovutil::br_coverage && $br_found != 0;
++    $r .= " blocks=$blk_found hit=$blk_hit"        if $blk_coverage && $blk_found != 0;
+     info($r . "\n");
+ 
+     my $fileHasNoBaselineInfo =
+@@ -7843,7 +8077,7 @@ END_OF_HTML
+             if ($main::show_hitTotalCol) {
+                 push(@keys, $opt_missed ? "missed" : "hit");
+             }
+-            if ($main::show_tla) {
++            if ($main::show_tla && exists($activeTlaCols->{$covType})) {
+                 push(@keys, @{$activeTlaCols->{$covType}});
+             }
+             foreach my $key (@keys) {
+@@ -7955,6 +8189,12 @@ END_OF_HTML
+     # Test data
+     foreach my $entry (@entries) {
+         my ($found, $hit, $covtype, $callback) = @{$entry};
++        if ('block' eq $covtype) {
++            # no per-test block data
++            my $n = $main::show_hitTotalCol ? 4 : 3;
++            write_html($handle, "    <td class=\"testPer\"></td>\n") while ($n--);
++            next;
++        }
+         my $rate = rate($hit, $found, "&nbsp;%");
+         if ('line' eq $covtype &&
+             defined($showBinDetail)) {
+@@ -9601,6 +9841,26 @@ END_OF_HTML
+         push(@row_right, \@dataRow)
+             if ($type != $HDR_TESTDESC);
+     }
++    if ($blk_coverage && $type != $HDR_TESTDESC) {
++        my $tot = $summary->blk_found();
++        my $hit = $summary->blk_hit();
++        $style =
++            $rate_name[classify_rate($tot, $hit, $blk_med_limit, $blk_hi_limit)];
++        $rate = rate($hit, $tot, "&nbsp;%");
++        $hit -= $tot
++            if $main::opt_missed;    # negative number
++        my @dataRow = ([undef, "headerItem", "Basic Blocks:"],
++                       [undef, "headerCovTableEntry$style", $rate],
++                       [undef, "headerCovTableEntry", $tot]);
++        if ($main::show_hitTotalCol) {
++            push(@dataRow, [undef, "headerCovTableEntry", $hit]);
++        }
++        if ($main::show_tla) {
++            push(@dataRow, [undef, "headerCovTableEntry", ""])
++                foreach (@$tlaSummaryTypes);
++        }
++        push(@row_right, \@dataRow);
++    }
+ 
+     # Aged coverage
+     if ($show_dateBins) {
+@@ -9826,6 +10086,23 @@ sub get_br_code($$$$$$)
+     return $result;
+ }
+ 
++sub get_blk_code($$$$$$)
++{
++    my ($type, $text, $sort_button, $bin_type, $primary_key, $base) = @_;
++    my $result = $text;
++    my $link;
++    my $key = 'name' ne $primary_key ? "-bin_$primary_key" : "";
++
++    if ($sort_button) {
++        $link = "index$key$bin_type";
++        $link .= '-detail'
++            unless ($type == $HEAD_NO_DETAIL);
++        $link .= "-sort-blk.$html_ext";
++    }
++    $result .= get_sort_code($link, "basic block coverage", $base);
++    return $result;
++}
++
+ #
+ # write_file_table(filehandle, base_dir, perTestcaseData,
+ #                  parentSummary, ctrlSettings, activeTlaCols)
+@@ -9907,6 +10184,12 @@ sub write_file_table(*$$$$$)
+                               "Branch Coverage",
+                               $sort && $sort_type != $SORT_BRANCH,
+                               $bin_type, $primary_key, $base_dir);
++    my $blk_code;
++    $blk_code = get_blk_code($hide,
++                           "Basic Block Coverage",
++                           $sort && $sort_type != $SORT_BLOCK,
++                           $bin_type, $primary_key, $base_dir)
++        if $blk_coverage;
+ 
+     my @head_columns;
+ 
+@@ -9946,6 +10229,12 @@ sub write_file_table(*$$$$$)
+         if ($lcovutil::br_coverage);
+     push(@head_columns, [$func_code, $#functionCovCols + 1, \@functionCovCols])
+         if ($lcovutil::func_coverage);
++    if ($blk_coverage) {
++        my @blkCovCols = (["Rate", 2], "Total");
++        push(@blkCovCols, $main::opt_missed ? "Missed" : "Hit")
++            if ($main::show_hitTotalCol);
++        push(@head_columns, [$blk_code, $#blkCovCols + 2, \@blkCovCols]);
++    }
+ 
+     my $showBinDetail = undef;
+     if ($bin_type eq '-date' &&
+@@ -10191,6 +10480,22 @@ sub write_file_table(*$$$$$)
+                   0, $cbStruct, 'function'
+                  ]);
+         }
++        if ($blk_coverage) {
++            my $s = $primaryCb->summary();
++            if ($primary_key eq 'name' && defined($s)) {
++                push(@columns,
++                     [$s->blk_found(), $s->blk_hit(),
++                      $blk_med_limit, $blk_hi_limit,
++                      1, CovTypeSummaryCallback->new($s, 'block'),
++                      'block'
++                     ]);
++            } else {
++                push(@columns,
++                     [0, 0, $blk_med_limit, $blk_hi_limit, 1,
++                      NoBlockDataCallback->new(), 'block'
++                     ]);
++            }
++        }
+         # pass 'dirSummary' to print method:  we omit the 'owner' column if
+         #  none of the files in this directory have any owner information
+         #  (i.e., none of them are found in the repo)
+@@ -10223,6 +10528,8 @@ sub write_file_table(*$$$$$)
+                 $sortElem = 2;
+             } elsif ($sort_type == $SORT_FUNC) {
+                 $sortElem = 3;
++            } else {
++                $sortElem = 1;
+             }
+             @secondaryRows =
+                 sort({
+@@ -10266,6 +10573,10 @@ sub write_file_table(*$$$$$)
+                       'function'
+                      ]);
+             }
++            push(@ownerColData,
++                 [0, 0, $blk_med_limit, $blk_hi_limit, 1,
++                  NoBlockDataCallback->new(), 'block'
++                 ]) if $blk_coverage;
+             if ($dirSummary->type() eq 'directory') {
+                 # use the basename (not the path or full path) in the
+                 #  secondary key list:
+@@ -10336,6 +10647,8 @@ sub write_file_table(*$$$$$)
+                                    $testfncdata->value($testname), $fileDetails,
+                                    'function')
+                  ]) if ($lcovutil::func_coverage);
++            push(@results, [0, 0, 'block', NoBlockDataCallback->new()])
++                if $blk_coverage;
+ 
+             my $href = $testname;
+             # Insert link to description of available
+-- 
+2.43.0
+
